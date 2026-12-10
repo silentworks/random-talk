@@ -15,6 +15,9 @@ export const supabase = supabaseConfigured
       auth: {
         persistSession: true,
         autoRefreshToken: true,
+        // Keep identity tab-scoped so opening a second tab can create a second
+        // anonymous chatter instead of reusing the same Supabase user.
+        storage: window.sessionStorage,
       },
       realtime: {
         params: {

@@ -23,4 +23,4 @@ npm install
 npm run dev
 ```
 
-Open the app in two browser windows or devices to test matching. Messages are intentionally not written to Postgres.
+Open the app in two browser tabs, windows, or devices to test matching. Sessions are tab-scoped so each tab can receive its own anonymous identity. Messages are intentionally not written to Postgres.
