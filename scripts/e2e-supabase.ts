@@ -1,4 +1,5 @@
 import { createClient } from '@supabase/supabase-js'
+import { createEncryptionContext, decryptText, deriveRoomKey, encryptText } from '../src/crypto'
 
 const url = process.env.VITE_SUPABASE_URL
 const anonKey = process.env.VITE_SUPABASE_ANON_KEY
@@ -105,8 +106,14 @@ try {
   await subscribe(participantChannel, 'participant')
   await sleep(500)
 
-  const first = await matchOnce(a, 'client A initial')
-  if (first?.state === 'matched') throw new Error('new test user unexpectedly had an active room')
+  let first = await matchOnce(a, 'client A initial')
+  let drainedRooms = 0
+  while (first?.state === 'matched' && first.room_id && drainedRooms < 10) {
+    await a.rpc('end_room', { p_room_id: first.room_id })
+    drainedRooms += 1
+    first = await matchOnce(a, 'client A initial')
+  }
+  if (first?.state === 'matched') throw new Error('could not drain stale waiting rooms before the controlled test')
   const second = await waitForMatch(b, 'client B')
   const firstMatch = await waitForMatch(a, 'client A')
 
@@ -136,28 +143,47 @@ try {
   const topic = `random-talk:room:${roomId}`
   const channelA = a.channel(topic, { config: { broadcast: { self: false }, presence: { key: idA } } })
   const channelB = b.channel(topic, { config: { broadcast: { self: false }, presence: { key: idB } } })
+  const encryptionA = await createEncryptionContext()
+  const encryptionB = await createEncryptionContext()
 
   const aSawMessage = nextBroadcast(channelA, 'message', 'B-to-A message')
   const bSawMessage = nextBroadcast(channelB, 'message', 'A-to-B message')
 
   await Promise.all([subscribe(channelA, 'A'), subscribe(channelB, 'B')])
   await Promise.all([
-    channelA.track({ joined_at: new Date().toISOString() }),
-    channelB.track({ joined_at: new Date().toISOString() }),
+    channelA.track({ joined_at: new Date().toISOString(), encryption_key: encryptionA.publicKeyJwk }),
+    channelB.track({ joined_at: new Date().toISOString(), encryption_key: encryptionB.publicKeyJwk }),
   ])
 
   await waitFor(() => Object.keys(channelA.presenceState()).includes(idB), 'A seeing B presence')
   await waitFor(() => Object.keys(channelB.presenceState()).includes(idA), 'B seeing A presence')
   console.log('realtime presence: ok')
 
-  await channelA.send({ type: 'broadcast', event: 'message', payload: { sender: idA, text: 'hello from A' } })
-  const bPayload = await bSawMessage
-  if (bPayload.text !== 'hello from A') throw new Error('B received incorrect message payload')
+  const stateA = channelA.presenceState()
+  const stateB = channelB.presenceState()
+  const peerPublicKeyForA = stateA[idB]?.[0]?.encryption_key
+  const peerPublicKeyForB = stateB[idA]?.[0]?.encryption_key
+  if (!peerPublicKeyForA || !peerPublicKeyForB) throw new Error('presence did not carry both encryption public keys')
 
-  await channelB.send({ type: 'broadcast', event: 'message', payload: { sender: idB, text: 'hello from B' } })
+  const roomKeyA = await deriveRoomKey(encryptionA, peerPublicKeyForA)
+  const roomKeyB = await deriveRoomKey(encryptionB, peerPublicKeyForB)
+  if (roomKeyA.keyId !== roomKeyB.keyId) throw new Error('clients derived different encryption key IDs')
+  console.log('ephemeral ECDH key exchange: ok')
+
+  const encryptedForB = await encryptText(roomKeyA.key, roomKeyA.keyId, 'hello from A')
+  await channelA.send({ type: 'broadcast', event: 'message', payload: { sender: idA, ...encryptedForB } })
+  const bPayload = await bSawMessage
+  if ('text' in bPayload) throw new Error('A-to-B payload exposed plaintext text')
+  if (bPayload.key_id !== roomKeyA.keyId) throw new Error('A-to-B payload had the wrong encryption key ID')
+  if ((await decryptText(roomKeyB.key, bPayload)) !== 'hello from A') throw new Error('B could not decrypt A message')
+
+  const encryptedForA = await encryptText(roomKeyB.key, roomKeyB.keyId, 'hello from B')
+  await channelB.send({ type: 'broadcast', event: 'message', payload: { sender: idB, ...encryptedForA } })
   const aPayload = await aSawMessage
-  if (aPayload.text !== 'hello from B') throw new Error('A received incorrect message payload')
-  console.log('bidirectional broadcast messaging: ok')
+  if ('text' in aPayload) throw new Error('B-to-A payload exposed plaintext text')
+  if (aPayload.key_id !== roomKeyB.keyId) throw new Error('B-to-A payload had the wrong encryption key ID')
+  if ((await decryptText(roomKeyA.key, aPayload)) !== 'hello from B') throw new Error('A could not decrypt B message')
+  console.log('encrypted bidirectional broadcast messaging: ok')
 
   const { data: endData, error: endError } = await a.rpc('end_room', { p_room_id: roomId })
   if (endError) throw new Error(`end_room failed: ${endError.message}`)

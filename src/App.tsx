@@ -1,6 +1,8 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import type { RealtimeChannel } from '@supabase/supabase-js'
 import { ensureAnonymousUser, supabase, supabaseConfigured } from './supabase'
+import { createEncryptionContext, decryptText, deriveRoomKey, encryptText } from './crypto'
+import type { EncryptionContext } from './crypto'
 
 type Screen = 'landing' | 'chat'
 type ChatStatus = 'connecting' | 'waiting' | 'matched' | 'ended' | 'closed' | 'error'
@@ -67,10 +69,10 @@ export default function App() {
         <section className="hero">
           <Logo />
           <p className="hero__brand">Random Talk</p>
-          <h1 className="hero__title">Talk to someone new.</h1>
+          <h1 className="hero__title">Start a random conversation.</h1>
           <p className="hero__text">
-            One tap and you are matched with a random stranger for an anonymous, text-only chat. No names, no sign-up.
-            Messages are relayed through Supabase Realtime and never stored.
+            We’ll pair you with one available person for a private text chat. No profiles or accounts; messages are
+            encrypted between your browsers and disappear when the chat ends.
           </p>
           <button className="btn" onClick={startChat} disabled={!supabaseConfigured || starting}>
             {starting ? 'Starting…' : 'Start chatting'}
@@ -83,14 +85,14 @@ export default function App() {
           </div>
           <div className="links">
             <p>
-              <span>Backend:</span> Supabase anonymous auth, Postgres matchmaking, presence, and broadcast
+              <span>How it works:</span> anonymous pairing, encrypted browser-to-browser messages, no chat history
             </p>
           </div>
         </section>
       </main>
       <footer>
         <div className="foot">
-          <p>Anonymous text chat. Be kind. Don't share personal information.</p>
+          <p>Chat respectfully and keep personal details private.</p>
         </div>
       </footer>
     </div>
@@ -106,6 +108,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
   const [onlineCount, setOnlineCount] = useState<number | null>(null)
   const [input, setInput] = useState('')
   const [confirmingSkip, setConfirmingSkip] = useState(false)
+  const [encryptionReady, setEncryptionReady] = useState(false)
 
   const activeRef = useRef(false)
   const statusRef = useRef<ChatStatus>('connecting')
@@ -124,6 +127,9 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
   const typingSentRef = useRef(false)
   const lastTypingPingAtRef = useRef(0)
   const confirmTimerRef = useRef<number | null>(null)
+  const encryptionContextRef = useRef<EncryptionContext | null>(null)
+  const encryptionKeyRef = useRef<CryptoKey | null>(null)
+  const encryptionKeyIdRef = useRef<string | null>(null)
   const messagesRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
@@ -145,6 +151,13 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
       window.clearTimeout(peerMissingTimerRef.current)
       peerMissingTimerRef.current = null
     }
+  }, [])
+
+  const clearEncryption = useCallback(() => {
+    encryptionContextRef.current = null
+    encryptionKeyRef.current = null
+    encryptionKeyIdRef.current = null
+    setEncryptionReady(false)
   }, [])
 
   const stopTyping = useCallback((notify = true) => {
@@ -172,6 +185,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
       roomChannelRef.current = null
       sawPeerRef.current = false
       clearPeerMissingTimer()
+      clearEncryption()
       stopTyping(false)
       setPeerTyping(false)
 
@@ -195,7 +209,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
 
       if (channel) await supabase.removeChannel(channel)
     },
-    [clearPeerMissingTimer, stopTyping, userId],
+    [clearEncryption, clearPeerMissingTimer, stopTyping, userId],
   )
 
   const handlePeerLeft = useCallback(() => {
@@ -204,6 +218,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     roomIdRef.current = null
     sawPeerRef.current = false
     clearPeerMissingTimer()
+    clearEncryption()
     stopTyping(false)
     setPeerTyping(false)
 
@@ -216,17 +231,40 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     setActionMode('next')
     setHint('')
     pushMessage('Stranger left the chat.', 'end')
-  }, [clearPeerMissingTimer, pushMessage, stopTyping, updateStatus])
+  }, [clearEncryption, clearPeerMissingTimer, pushMessage, stopTyping, updateStatus])
+
+  const establishEncryption = useCallback(
+    async (peerPublicKeyJwk: JsonWebKey) => {
+      const context = encryptionContextRef.current
+      if (!context || encryptionKeyRef.current) return
+      try {
+        const { key, keyId } = await deriveRoomKey(context, peerPublicKeyJwk)
+        if (encryptionContextRef.current !== context) return
+        encryptionKeyRef.current = key
+        encryptionKeyIdRef.current = keyId
+        setEncryptionReady(true)
+      } catch (error) {
+        console.warn('encryption setup failed', error)
+        updateStatus('error')
+        setHint('Could not establish an encrypted chat.')
+        setActionMode('idle')
+      }
+    },
+    [updateStatus],
+  )
 
   const inspectPresence = useCallback(
     (channel: RealtimeChannel) => {
       if (roomChannelRef.current !== channel || statusRef.current !== 'matched') return
-      const state = channel.presenceState()
-      const peerPresent = Object.keys(state).some((key) => key !== userId)
+      const state = channel.presenceState() as Record<string, Array<{ encryption_key?: JsonWebKey }>>
+      const peerEntry = Object.entries(state).find(([key]) => key !== userId)
+      const peerPresent = Boolean(peerEntry)
 
       if (peerPresent) {
         sawPeerRef.current = true
         clearPeerMissingTimer()
+        const peerPublicKey = peerEntry?.[1]?.[0]?.encryption_key
+        if (peerPublicKey) void establishEncryption(peerPublicKey)
         return
       }
 
@@ -239,7 +277,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
         }, hasSeenPeer ? 1800 : 1000)
       }
     },
-    [clearPeerMissingTimer, handlePeerLeft, userId],
+    [clearPeerMissingTimer, establishEncryption, handlePeerLeft, userId],
   )
 
   const showPeerTyping = useCallback(() => {
@@ -255,6 +293,19 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
 
       await endCurrentRoom(false)
       if (!activeRef.current) return
+
+      let encryptionContext: EncryptionContext
+      try {
+        encryptionContext = await createEncryptionContext()
+      } catch (error) {
+        console.warn('encryption initialization failed', error)
+        updateStatus('error')
+        setHint('This browser could not initialize encryption.')
+        setActionMode('idle')
+        return
+      }
+      if (!activeRef.current) return
+      encryptionContextRef.current = encryptionContext
 
       roomIdRef.current = roomId
       roomJoinedAtRef.current = Date.now()
@@ -278,9 +329,27 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
 
       channel
         .on('broadcast', { event: 'message' }, ({ payload }) => {
-          if (!payload || payload.sender === userId || typeof payload.text !== 'string') return
+          if (
+            !payload ||
+            payload.sender === userId ||
+            payload.v !== 1 ||
+            typeof payload.iv !== 'string' ||
+            typeof payload.ciphertext !== 'string' ||
+            typeof payload.key_id !== 'string'
+          ) {
+            return
+          }
+          const key = encryptionKeyRef.current
+          if (!key || payload.key_id !== encryptionKeyIdRef.current) return
           setPeerTyping(false)
-          pushMessage(payload.text.slice(0, MESSAGE_LIMIT), 'them')
+          void decryptText(key, {
+            v: 1,
+            iv: payload.iv,
+            ciphertext: payload.ciphertext,
+            key_id: payload.key_id,
+          })
+            .then((text) => pushMessage(text.slice(0, MESSAGE_LIMIT), 'them'))
+            .catch(() => pushMessage('[message could not be decrypted]', 'them'))
         })
         .on('broadcast', { event: 'typing' }, ({ payload }) => {
           if (!payload || payload.sender === userId) return
@@ -299,8 +368,12 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
             roomGenerationRef.current === generation &&
             roomChannelRef.current === channel
           ) {
-            void channel.track({ joined_at: new Date().toISOString() })
+            void channel.track({
+              joined_at: new Date().toISOString(),
+              encryption_key: encryptionContext.publicKeyJwk,
+            })
             window.setTimeout(() => inspectPresence(channel), 3000)
+            window.setTimeout(() => inspectPresence(channel), 8500)
           }
         })
     },
@@ -409,16 +482,17 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
   }, [messages])
 
   useEffect(() => {
-    if (status === 'matched') inputRef.current?.focus()
-  }, [status])
+    if (status === 'matched' && encryptionReady) inputRef.current?.focus()
+  }, [encryptionReady, status])
 
   const live = status === 'matched'
+  const chatReady = live && encryptionReady
   const actionDisabled = actionMode === 'idle'
   const actionLabel = actionMode === 'next' ? 'Next' : 'Skip'
-  const connectedBanner = 'Connected to a stranger! Say hi!'
+  const connectedBanner = encryptionReady ? 'Connected to a stranger! Say hi!' : 'Establishing encrypted chat…'
 
   function sendTyping(typing: boolean) {
-    if (!roomChannelRef.current || !live) return
+    if (!roomChannelRef.current || !chatReady) return
     typingSentRef.current = typing
     lastTypingPingAtRef.current = typing ? Date.now() : 0
     void roomChannelRef.current.send({
@@ -429,7 +503,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
   }
 
   function notifyInput(value: string) {
-    if (!live) return
+    if (!chatReady) return
     if (!value.trim()) {
       if (typingSentRef.current) stopTyping(true)
       return
@@ -440,20 +514,29 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     typingTimerRef.current = window.setTimeout(() => sendTyping(false), 1400)
   }
 
-  function sendMessage(event: FormEvent) {
+  async function sendMessage(event: FormEvent) {
     event.preventDefault()
     const text = input.trim().slice(0, MESSAGE_LIMIT)
     const channel = roomChannelRef.current
-    if (!text || !live || !channel) return
-    pushMessage(text, 'me')
-    setInput('')
-    stopTyping(true)
-    void channel.send({
-      type: 'broadcast',
-      event: 'message',
-      payload: { sender: userId, text },
-    })
-    inputRef.current?.blur()
+    const key = encryptionKeyRef.current
+    const keyId = encryptionKeyIdRef.current
+    if (!text || !chatReady || !channel || !key || !keyId) return
+
+    try {
+      const encrypted = await encryptText(key, keyId, text)
+      pushMessage(text, 'me')
+      setInput('')
+      stopTyping(true)
+      void channel.send({
+        type: 'broadcast',
+        event: 'message',
+        payload: { sender: userId, ...encrypted },
+      })
+      inputRef.current?.blur()
+    } catch (error) {
+      console.warn('message encryption failed', error)
+      pushMessage('Message could not be encrypted.', 'end')
+    }
   }
 
   function moveOn() {
@@ -551,11 +634,11 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
             }}
             onBlur={() => typingSentRef.current && stopTyping(true)}
             maxLength={MESSAGE_LIMIT}
-            disabled={!live}
-            placeholder={live ? 'Type a message…' : ''}
+            disabled={!chatReady}
+            placeholder={chatReady ? 'Type a message…' : live ? 'Establishing encryption…' : ''}
             autoComplete="off"
           />
-          <button className="composer__send" disabled={!live || !input.trim()} type="submit">Send</button>
+          <button className="composer__send" disabled={!chatReady || !input.trim()} type="submit">Send</button>
         </div>
       </form>
     </div>
