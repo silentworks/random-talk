@@ -21,10 +21,10 @@ type MatchmakeResult = {
 
 const MESSAGE_LIMIT = 1000
 const MESSAGE_HISTORY = 400
-const LOBBY_TOPIC = 'twostrangers:lobby'
+const LOBBY_TOPIC = 'random-talk:lobby'
 
 function Logo({ small = false }: { small?: boolean }) {
-  return <span className={small ? 'logo logo--small' : 'logo'}>2S</span>
+  return <span className={small ? 'logo logo--small' : 'logo'}>RT</span>
 }
 
 export default function App() {
@@ -42,7 +42,7 @@ export default function App() {
       setUserId(id)
       setScreen('chat')
       window.history.pushState({}, '', '/chat')
-      document.title = 'Chat — TwoStrangers'
+      document.title = 'Chat — Random Talk'
     } catch (error) {
       setStartError(error instanceof Error ? error.message : 'Could not start chat.')
     } finally {
@@ -54,7 +54,7 @@ export default function App() {
     setScreen('landing')
     setUserId(null)
     window.history.pushState({}, '', '/')
-    document.title = 'TwoStrangers — anonymous text chat with a stranger'
+    document.title = 'Random Talk — anonymous text chat with a stranger'
   }
 
   if (screen === 'chat' && userId) {
@@ -66,7 +66,7 @@ export default function App() {
       <main>
         <section className="hero">
           <Logo />
-          <p className="hero__brand">TwoStrangers</p>
+          <p className="hero__brand">Random Talk</p>
           <h1 className="hero__title">Talk to someone new.</h1>
           <p className="hero__text">
             One tap and you are matched with a random stranger for an anonymous, text-only chat. No names, no sign-up.
@@ -268,7 +268,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
       setActionMode('skip')
       updateStatus('matched')
 
-      const channel = supabase.channel(`twostrangers:room:${roomId}`, {
+      const channel = supabase.channel(`random-talk:room:${roomId}`, {
         config: {
           broadcast: { self: false },
           presence: { key: userId },
@@ -351,7 +351,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     activeRef.current = true
 
     const participantChannel = client
-      .channel(`twostrangers:participant:${userId}`)
+      .channel(`random-talk:participant:${userId}`)
       .on(
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'participants', filter: `id=eq.${userId}` },
@@ -490,9 +490,9 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     <div className="chat-page">
       <header className="topbar">
         <div className="topbar__inner">
-          <a className="brand" href="/" onClick={(event) => { event.preventDefault(); onHome() }} aria-label="TwoStrangers home">
+          <a className="brand" href="/" onClick={(event) => { event.preventDefault(); onHome() }} aria-label="Random Talk home">
             <Logo small />
-            <span className="brand__name">TwoStrangers</span>
+            <span className="brand__name">Random Talk</span>
           </a>
           {onlineCount !== null && <span className="online">{onlineCount.toLocaleString()} online</span>}
         </div>

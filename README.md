@@ -1,6 +1,6 @@
-# TwoStrangers clone
+# Random Talk
 
-An anonymous one-to-one text chat inspired by twostrangers.pages.dev, implemented with React, Vite, and Supabase.
+Random Talk is an anonymous one-to-one text chat implemented with React, Vite, and Supabase.
 
 - No visible sign-up: Supabase anonymous auth creates the user session.
 - Postgres `matchmake()` pairs waiting users inside a transaction.
@@ -12,7 +12,7 @@ An anonymous one-to-one text chat inspired by twostrangers.pages.dev, implemente
 
 1. Create a Supabase project.
 2. In **Authentication → Sign In / Providers**, enable **Anonymous sign-ins**.
-3. Run `supabase/migrations/20251210203000_create_twostrangers.sql` in the SQL editor, or apply it with the Supabase CLI.
+3. Run `supabase/migrations/20251210203000_create_random_talk.sql` in the SQL editor, or apply it with the Supabase CLI.
 4. In **Project Settings → API**, copy the project URL and anon key.
 5. Create `.env.local` from `.env.example` and fill in those values.
 

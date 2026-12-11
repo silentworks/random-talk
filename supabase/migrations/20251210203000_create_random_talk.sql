@@ -1,4 +1,4 @@
--- TwoStrangers clone schema: anonymous matchmaking without message persistence.
+-- Random Talk schema: anonymous matchmaking without message persistence.
 create extension if not exists pgcrypto;
 
 create table if not exists public.participants (
