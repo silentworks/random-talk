@@ -103,6 +103,7 @@ try {
       },
     )
   await subscribe(participantChannel, 'participant')
+  await sleep(500)
 
   const first = await matchOnce(a, 'client A initial')
   if (first?.state === 'matched') throw new Error('new test user unexpectedly had an active room')
