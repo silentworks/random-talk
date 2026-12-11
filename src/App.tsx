@@ -1,7 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import type { RealtimeChannel } from '@supabase/supabase-js'
 import { ensureAnonymousUser, supabase, supabaseConfigured } from './supabase'
-import { createEncryptionContext, decryptText, deriveRoomKey, encryptText } from './crypto'
+import { createEncryptionContext, decryptBytes, decryptText, deriveRoomKey, encryptBytes, encryptText } from './crypto'
 import type { EncryptionContext } from './crypto'
 
 type Screen = 'landing' | 'chat'
@@ -13,6 +13,8 @@ type ChatMessage = {
   id: number
   text: string
   kind: MessageKind
+  audioUrl?: string
+  audioDurationMs?: number
 }
 
 type MatchmakeResult = {
@@ -23,7 +25,19 @@ type MatchmakeResult = {
 
 const MESSAGE_LIMIT = 1000
 const MESSAGE_HISTORY = 400
+const VOICE_NOTE_LIMIT_MS = 15000
+const VOICE_NOTE_MAX_BYTES = 128 * 1024
 const LOBBY_TOPIC = 'random-talk:lobby'
+
+function supportedAudioMimeType() {
+  if (typeof MediaRecorder === 'undefined') return ''
+  return ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((type) => MediaRecorder.isTypeSupported(type)) ?? ''
+}
+
+function voiceDurationLabel(durationMs?: number) {
+  if (!durationMs) return 'Voice note'
+  return `Voice note · ${Math.max(1, Math.round(durationMs / 1000))}s`
+}
 
 function Logo({ small = false }: { small?: boolean }) {
   return <span className={small ? 'logo logo--small' : 'logo'}>RT</span>
@@ -56,7 +70,7 @@ export default function App() {
     setScreen('landing')
     setUserId(null)
     window.history.pushState({}, '', '/')
-    document.title = 'Random Talk — anonymous text chat with a stranger'
+    document.title = 'Random Talk — anonymous chat with a stranger'
   }
 
   if (screen === 'chat' && userId) {
@@ -71,8 +85,8 @@ export default function App() {
           <p className="hero__brand">Random Talk</p>
           <h1 className="hero__title">Start a random conversation.</h1>
           <p className="hero__text">
-            We’ll pair you with one available person for a private text chat. No profiles or accounts; messages are
-            encrypted between your browsers and disappear when the chat ends.
+            We’ll pair you with one available person for a private text and voice chat. No profiles or accounts;
+            messages are encrypted between your browsers and disappear when the chat ends.
           </p>
           <button className="btn" onClick={startChat} disabled={!supabaseConfigured || starting}>
             {starting ? 'Starting…' : 'Start chatting'}
@@ -85,7 +99,7 @@ export default function App() {
           </div>
           <div className="links">
             <p>
-              <span>How it works:</span> anonymous pairing, encrypted browser-to-browser messages, no chat history
+              <span>How it works:</span> anonymous pairing, encrypted text and voice messages, no chat history
             </p>
           </div>
         </section>
@@ -109,6 +123,8 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
   const [input, setInput] = useState('')
   const [confirmingSkip, setConfirmingSkip] = useState(false)
   const [encryptionReady, setEncryptionReady] = useState(false)
+  const [isRecording, setIsRecording] = useState(false)
+  const [voiceError, setVoiceError] = useState('')
 
   const activeRef = useRef(false)
   const statusRef = useRef<ChatStatus>('connecting')
@@ -117,6 +133,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
   const participantChannelRef = useRef<RealtimeChannel | null>(null)
   const lobbyChannelRef = useRef<RealtimeChannel | null>(null)
   const matchInFlightRef = useRef(false)
+  const retryMatchRef = useRef<() => void>(() => {})
   const nextMessageIdRef = useRef(1)
   const roomGenerationRef = useRef(0)
   const roomJoinedAtRef = useRef(0)
@@ -130,6 +147,13 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
   const encryptionContextRef = useRef<EncryptionContext | null>(null)
   const encryptionKeyRef = useRef<CryptoKey | null>(null)
   const encryptionKeyIdRef = useRef<string | null>(null)
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const mediaStreamRef = useRef<MediaStream | null>(null)
+  const recordingChunksRef = useRef<Blob[]>([])
+  const recordingStartedAtRef = useRef(0)
+  const recordingTimerRef = useRef<number | null>(null)
+  const discardRecordingRef = useRef(false)
+  const audioUrlsRef = useRef<Set<string>>(new Set())
   const messagesRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
@@ -138,12 +162,52 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     setStatus(next)
   }, [])
 
-  const pushMessage = useCallback((text: string, kind: MessageKind) => {
-    setMessages((current) => {
-      if (kind === 'end' && current[current.length - 1]?.kind === 'end') return current
-      const next = [...current, { id: nextMessageIdRef.current++, text, kind }]
-      return next.length > MESSAGE_HISTORY ? next.slice(next.length - MESSAGE_HISTORY) : next
-    })
+  const pushMessage = useCallback(
+    (text: string, kind: MessageKind, audio?: { url: string; durationMs?: number }) => {
+      setMessages((current) => {
+        if (kind === 'end' && current[current.length - 1]?.kind === 'end') return current
+        const next = [
+          ...current,
+          {
+            id: nextMessageIdRef.current++,
+            text,
+            kind,
+            audioUrl: audio?.url,
+            audioDurationMs: audio?.durationMs,
+          },
+        ]
+        return next.length > MESSAGE_HISTORY ? next.slice(next.length - MESSAGE_HISTORY) : next
+      })
+    },
+    [],
+  )
+
+  const pushAudioMessage = useCallback(
+    (url: string, kind: Exclude<MessageKind, 'end'>, durationMs?: number) => {
+      audioUrlsRef.current.add(url)
+      pushMessage('', kind, { url, durationMs })
+    },
+    [pushMessage],
+  )
+
+  const clearAudioUrls = useCallback(() => {
+    audioUrlsRef.current.forEach((url) => URL.revokeObjectURL(url))
+    audioUrlsRef.current.clear()
+  }, [])
+
+  const discardVoiceRecording = useCallback(() => {
+    discardRecordingRef.current = true
+    if (recordingTimerRef.current !== null) {
+      window.clearTimeout(recordingTimerRef.current)
+      recordingTimerRef.current = null
+    }
+    const recorder = mediaRecorderRef.current
+    mediaRecorderRef.current = null
+    if (recorder && recorder.state !== 'inactive') recorder.stop()
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop())
+    mediaStreamRef.current = null
+    recordingChunksRef.current = []
+    setIsRecording(false)
   }, [])
 
   const clearPeerMissingTimer = useCallback(() => {
@@ -186,6 +250,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
       sawPeerRef.current = false
       clearPeerMissingTimer()
       clearEncryption()
+      discardVoiceRecording()
       stopTyping(false)
       setPeerTyping(false)
 
@@ -209,29 +274,50 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
 
       if (channel) await supabase.removeChannel(channel)
     },
-    [clearEncryption, clearPeerMissingTimer, stopTyping, userId],
+    [clearEncryption, clearPeerMissingTimer, discardVoiceRecording, stopTyping, userId],
   )
 
   const handlePeerLeft = useCallback(() => {
     if (!roomIdRef.current && statusRef.current !== 'matched') return
+    const wasEncrypted = Boolean(encryptionKeyRef.current)
     const roomId = roomIdRef.current
     roomIdRef.current = null
     sawPeerRef.current = false
     clearPeerMissingTimer()
     clearEncryption()
+    discardVoiceRecording()
     stopTyping(false)
     setPeerTyping(false)
 
     const channel = roomChannelRef.current
     roomChannelRef.current = null
     if (channel && supabase) void supabase.removeChannel(channel)
-    if (roomId && supabase) void supabase.rpc('end_room', { p_room_id: roomId })
+    const endRoomPromise =
+      roomId && supabase
+        ? Promise.resolve(supabase.rpc('end_room', { p_room_id: roomId }))
+            .then(({ error }) => {
+              if (error) console.warn('end_room failed', error.message)
+            })
+            .catch((error: unknown) => console.warn('end_room failed', error))
+        : Promise.resolve()
+
+    if (!wasEncrypted) {
+      updateStatus('waiting')
+      setActionMode('idle')
+      setHint('Looking for someone…')
+      void endRoomPromise.finally(() => {
+        window.setTimeout(() => {
+          if (activeRef.current && statusRef.current === 'waiting') retryMatchRef.current()
+        }, 250)
+      })
+      return
+    }
 
     updateStatus('ended')
     setActionMode('next')
     setHint('')
     pushMessage('Stranger left the chat.', 'end')
-  }, [clearEncryption, clearPeerMissingTimer, pushMessage, stopTyping, updateStatus])
+  }, [clearEncryption, clearPeerMissingTimer, discardVoiceRecording, pushMessage, stopTyping, updateStatus])
 
   const establishEncryption = useCallback(
     async (peerPublicKeyJwk: JsonWebKey) => {
@@ -312,9 +398,11 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
       sawPeerRef.current = false
       const generation = ++roomGenerationRef.current
 
+      clearAudioUrls()
       setMessages([])
       setInput('')
       setPeerTyping(false)
+      setVoiceError('')
       setHint('')
       setActionMode('skip')
       updateStatus('matched')
@@ -351,6 +439,40 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
             .then((text) => pushMessage(text.slice(0, MESSAGE_LIMIT), 'them'))
             .catch(() => pushMessage('[message could not be decrypted]', 'them'))
         })
+        .on('broadcast', { event: 'voice' }, ({ payload }) => {
+          if (
+            !payload ||
+            payload.sender === userId ||
+            payload.v !== 1 ||
+            typeof payload.iv !== 'string' ||
+            typeof payload.ciphertext !== 'string' ||
+            typeof payload.key_id !== 'string' ||
+            typeof payload.mime_type !== 'string' ||
+            !payload.mime_type.startsWith('audio/')
+          ) {
+            return
+          }
+          const key = encryptionKeyRef.current
+          if (!key || payload.key_id !== encryptionKeyIdRef.current) return
+          setPeerTyping(false)
+          void decryptBytes(key, {
+            v: 1,
+            iv: payload.iv,
+            ciphertext: payload.ciphertext,
+            key_id: payload.key_id,
+          })
+            .then((bytes) => {
+              if (!bytes.byteLength || bytes.byteLength > VOICE_NOTE_MAX_BYTES) throw new Error('invalid voice note size')
+              const blob = new Blob([bytes], { type: payload.mime_type.slice(0, 100) })
+              const url = URL.createObjectURL(blob)
+              const durationMs =
+                typeof payload.duration_ms === 'number' && Number.isFinite(payload.duration_ms)
+                  ? Math.min(Math.max(payload.duration_ms, 0), VOICE_NOTE_LIMIT_MS)
+                  : undefined
+              pushAudioMessage(url, 'them', durationMs)
+            })
+            .catch(() => pushMessage('[voice note could not be decrypted]', 'them'))
+        })
         .on('broadcast', { event: 'typing' }, ({ payload }) => {
           if (!payload || payload.sender === userId) return
           if (payload.typing) showPeerTyping()
@@ -377,7 +499,7 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
           }
         })
     },
-    [endCurrentRoom, handlePeerLeft, inspectPresence, pushMessage, showPeerTyping, updateStatus, userId],
+    [clearAudioUrls, endCurrentRoom, handlePeerLeft, inspectPresence, pushAudioMessage, pushMessage, showPeerTyping, updateStatus, userId],
   )
 
   const tryMatch = useCallback(async () => {
@@ -405,18 +527,26 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     }
   }, [connectRoom, updateStatus])
 
+  useEffect(() => {
+    retryMatchRef.current = () => {
+      void tryMatch()
+    }
+  }, [tryMatch])
+
   const startSearch = useCallback(async () => {
     if (!activeRef.current) return
     await endCurrentRoom(true)
     if (!activeRef.current) return
+    clearAudioUrls()
     setMessages([])
     setInput('')
     setPeerTyping(false)
+    setVoiceError('')
     setActionMode('idle')
     setHint('Looking for someone…')
     updateStatus('waiting')
     await tryMatch()
-  }, [endCurrentRoom, tryMatch, updateStatus])
+  }, [clearAudioUrls, endCurrentRoom, tryMatch, updateStatus])
 
   useEffect(() => {
     if (!supabase) return
@@ -467,15 +597,20 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
       if (typingTimerRef.current !== null) window.clearTimeout(typingTimerRef.current)
       if (typingHideTimerRef.current !== null) window.clearTimeout(typingHideTimerRef.current)
       if (confirmTimerRef.current !== null) window.clearTimeout(confirmTimerRef.current)
+      if (recordingTimerRef.current !== null) window.clearTimeout(recordingTimerRef.current)
       clearPeerMissingTimer()
+      discardVoiceRecording()
+      clearAudioUrls()
       void endCurrentRoom(false)
-      void client.rpc('leave_queue')
+      void client.rpc('leave_queue').then(({ error }) => {
+        if (error) console.warn('leave_queue failed', error.message)
+      })
       if (participantChannelRef.current) void client.removeChannel(participantChannelRef.current)
       if (lobbyChannelRef.current) void client.removeChannel(lobbyChannelRef.current)
       participantChannelRef.current = null
       lobbyChannelRef.current = null
     }
-  }, [clearPeerMissingTimer, connectRoom, endCurrentRoom, startSearch, tryMatch, userId])
+  }, [clearAudioUrls, clearPeerMissingTimer, connectRoom, discardVoiceRecording, endCurrentRoom, startSearch, tryMatch, userId])
 
   useEffect(() => {
     messagesRef.current?.scrollTo({ top: messagesRef.current.scrollHeight })
@@ -512,6 +647,112 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
     if (!typingSentRef.current || now - lastTypingPingAtRef.current >= 1500) sendTyping(true)
     if (typingTimerRef.current !== null) window.clearTimeout(typingTimerRef.current)
     typingTimerRef.current = window.setTimeout(() => sendTyping(false), 1400)
+  }
+
+  async function sendVoiceNote(blob: Blob, mimeType: string, durationMs: number) {
+    const channel = roomChannelRef.current
+    const key = encryptionKeyRef.current
+    const keyId = encryptionKeyIdRef.current
+    if (!channel || !key || !keyId || statusRef.current !== 'matched') return
+    if (!blob.size) {
+      setVoiceError('That voice note was empty.')
+      return
+    }
+    if (blob.size > VOICE_NOTE_MAX_BYTES) {
+      setVoiceError('That voice note is too large to send.')
+      return
+    }
+
+    try {
+      const encrypted = await encryptBytes(key, keyId, await blob.arrayBuffer())
+      const url = URL.createObjectURL(blob)
+      pushAudioMessage(url, 'me', durationMs)
+      setVoiceError('')
+      void channel.send({
+        type: 'broadcast',
+        event: 'voice',
+        payload: {
+          sender: userId,
+          ...encrypted,
+          mime_type: mimeType.slice(0, 100),
+          duration_ms: Math.min(durationMs, VOICE_NOTE_LIMIT_MS),
+        },
+      })
+    } catch (error) {
+      console.warn('voice encryption failed', error)
+      setVoiceError('Voice note could not be encrypted.')
+    }
+  }
+
+  async function toggleVoiceRecording() {
+    if (!chatReady) return
+    const activeRecorder = mediaRecorderRef.current
+    if (activeRecorder?.state === 'recording') {
+      activeRecorder.stop()
+      return
+    }
+    if (isRecording) return
+
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        throw new Error('MediaRecorder unavailable')
+      }
+      discardRecordingRef.current = false
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      if (!roomChannelRef.current || !encryptionKeyRef.current || statusRef.current !== 'matched') {
+        stream.getTracks().forEach((track) => track.stop())
+        return
+      }
+
+      mediaStreamRef.current = stream
+      const mimeType = supportedAudioMimeType()
+      const recorderOptions: MediaRecorderOptions = { audioBitsPerSecond: 24000 }
+      if (mimeType) recorderOptions.mimeType = mimeType
+      const recorder = new MediaRecorder(stream, recorderOptions)
+      recordingChunksRef.current = []
+      recordingStartedAtRef.current = Date.now()
+      mediaRecorderRef.current = recorder
+
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) recordingChunksRef.current.push(event.data)
+      }
+      recorder.onerror = () => {
+        setVoiceError('Voice recording failed.')
+        discardVoiceRecording()
+      }
+      recorder.onstop = () => {
+        if (recordingTimerRef.current !== null) {
+          window.clearTimeout(recordingTimerRef.current)
+          recordingTimerRef.current = null
+        }
+        mediaStreamRef.current?.getTracks().forEach((track) => track.stop())
+        mediaStreamRef.current = null
+        mediaRecorderRef.current = null
+        setIsRecording(false)
+
+        const chunks = recordingChunksRef.current
+        recordingChunksRef.current = []
+        const shouldDiscard = discardRecordingRef.current
+        discardRecordingRef.current = false
+        if (shouldDiscard) return
+
+        const type = recorder.mimeType || mimeType || chunks[0]?.type || 'audio/webm'
+        const blob = new Blob(chunks, { type })
+        const durationMs = Date.now() - recordingStartedAtRef.current
+        void sendVoiceNote(blob, type, durationMs)
+      }
+
+      recorder.start(500)
+      setVoiceError('')
+      setIsRecording(true)
+      recordingTimerRef.current = window.setTimeout(() => {
+        if (mediaRecorderRef.current?.state === 'recording') mediaRecorderRef.current.stop()
+      }, VOICE_NOTE_LIMIT_MS)
+    } catch (error) {
+      console.warn('microphone unavailable', error)
+      discardVoiceRecording()
+      setVoiceError('Microphone access is needed to send a voice note.')
+    }
   }
 
   async function sendMessage(event: FormEvent) {
@@ -588,7 +829,16 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
       <main className="chat">
         <div className="messages" ref={messagesRef}>
           {messages.map((message) => (
-            <div key={message.id} className={`msg msg--${message.kind}`}>{message.text}</div>
+            <div key={message.id} className={`msg msg--${message.kind}`}>
+              {message.audioUrl ? (
+                <span className="voice-note">
+                  <span className="voice-note__label">{voiceDurationLabel(message.audioDurationMs)}</span>
+                  <audio controls preload="metadata" src={message.audioUrl} />
+                </span>
+              ) : (
+                message.text
+              )}
+            </div>
           ))}
           {status === 'waiting' && (
             <div className="hint">
@@ -604,13 +854,21 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
         </div>
       </main>
 
-      <p className={peerTyping ? 'typing is-on' : 'typing'} aria-live="polite">
-        <span>Stranger is typing</span>
-        <span className="typing__dots">
-          <span className="typing__dot">.</span>
-          <span className="typing__dot">.</span>
-          <span className="typing__dot">.</span>
-        </span>
+      <p className={peerTyping || isRecording || voiceError ? 'typing is-on' : 'typing'} aria-live="polite">
+        {voiceError ? (
+          <span className="voice-error">{voiceError}</span>
+        ) : isRecording ? (
+          <span className="recording-label">Recording voice note… press Stop to send</span>
+        ) : (
+          <>
+            <span>Stranger is typing</span>
+            <span className="typing__dots">
+              <span className="typing__dot">.</span>
+              <span className="typing__dot">.</span>
+              <span className="typing__dot">.</span>
+            </span>
+          </>
+        )}
       </p>
 
       <form className="composer" onSubmit={sendMessage}>
@@ -638,6 +896,16 @@ function ChatPage({ userId, onHome }: { userId: string; onHome: () => void }) {
             placeholder={chatReady ? 'Type a message…' : live ? 'Establishing encryption…' : ''}
             autoComplete="off"
           />
+          <button
+            type="button"
+            className={isRecording ? 'composer__voice composer__voice--recording' : 'composer__voice'}
+            disabled={!chatReady}
+            onClick={() => void toggleVoiceRecording()}
+            aria-pressed={isRecording}
+            title="Record a voice note up to 15 seconds"
+          >
+            {isRecording ? 'Stop' : 'Voice'}
+          </button>
           <button className="composer__send" disabled={!chatReady || !input.trim()} type="submit">Send</button>
         </div>
       </form>

@@ -1,5 +1,5 @@
 import { createClient } from '@supabase/supabase-js'
-import { createEncryptionContext, decryptText, deriveRoomKey, encryptText } from '../src/crypto'
+import { createEncryptionContext, decryptBytes, decryptText, deriveRoomKey, encryptBytes, encryptText } from '../src/crypto'
 
 const url = process.env.VITE_SUPABASE_URL
 const anonKey = process.env.VITE_SUPABASE_ANON_KEY
@@ -85,14 +85,7 @@ try {
   const [idA, idB] = await Promise.all([signIn(a, 'client A'), signIn(b, 'client B')])
   console.log('anonymous auth: ok')
 
-  let resolveParticipantNotification
-  const participantNotification = new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Timed out waiting for postgres change notification')), 10000)
-    resolveParticipantNotification = (value) => {
-      clearTimeout(timeout)
-      resolve(value)
-    }
-  })
+  const participantNotifications: Array<{ status?: string; room_id?: string | null }> = []
   const participantChannel = a
     .channel(`test:participant:${idA}`)
     .on(
@@ -100,29 +93,45 @@ try {
       { event: 'UPDATE', schema: 'public', table: 'participants', filter: `id=eq.${idA}` },
       (payload) => {
         const row = payload.new
-        if (row?.status === 'matched' && row.room_id) resolveParticipantNotification(row)
+        if (row?.status === 'matched' && row.room_id) participantNotifications.push(row)
       },
     )
   await subscribe(participantChannel, 'participant')
   await sleep(500)
 
-  let first = await matchOnce(a, 'client A initial')
-  let drainedRooms = 0
-  while (first?.state === 'matched' && first.room_id && drainedRooms < 10) {
-    await a.rpc('end_room', { p_room_id: first.room_id })
-    drainedRooms += 1
-    first = await matchOnce(a, 'client A initial')
+  let firstMatch
+  let second
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    await matchOnce(a, 'client A')
+    await matchOnce(b, 'client B')
+    firstMatch = await matchOnce(a, 'client A refresh')
+    second = await matchOnce(b, 'client B refresh')
+    if (
+      firstMatch?.state === 'matched' &&
+      second?.state === 'matched' &&
+      firstMatch.room_id &&
+      firstMatch.room_id === second.room_id
+    ) {
+      break
+    }
+    if (firstMatch?.state === 'matched' && firstMatch.room_id) await a.rpc('end_room', { p_room_id: firstMatch.room_id })
+    if (second?.state === 'matched' && second.room_id) await b.rpc('end_room', { p_room_id: second.room_id })
+    await sleep(300)
   }
-  if (first?.state === 'matched') throw new Error('could not drain stale waiting rooms before the controlled test')
-  const second = await waitForMatch(b, 'client B')
-  const firstMatch = await waitForMatch(a, 'client A')
 
-  if (firstMatch.room_id !== second.room_id) {
-    throw new Error(`clients received different rooms: ${firstMatch.room_id} vs ${second.room_id}`)
+  if (
+    firstMatch?.state !== 'matched' ||
+    second?.state !== 'matched' ||
+    !firstMatch.room_id ||
+    firstMatch.room_id !== second.room_id
+  ) {
+    throw new Error(`clients did not share a room after clearing stale matches: ${firstMatch?.room_id} vs ${second?.room_id}`)
   }
   const roomId = second.room_id
-  const notifiedRow = await participantNotification
-  if (notifiedRow.room_id !== roomId) throw new Error('postgres change notification had the wrong room')
+  await waitFor(
+    () => participantNotifications.some((row) => row.room_id === roomId),
+    'postgres change notification for the controlled room',
+  )
   console.log('transactional matchmaking and postgres changes: ok')
 
   const { data: ownRows, error: ownError } = await a
@@ -148,6 +157,7 @@ try {
 
   const aSawMessage = nextBroadcast(channelA, 'message', 'B-to-A message')
   const bSawMessage = nextBroadcast(channelB, 'message', 'A-to-B message')
+  const aSawVoice = nextBroadcast(channelA, 'voice', 'B-to-A voice note')
 
   await Promise.all([subscribe(channelA, 'A'), subscribe(channelB, 'B')])
   await Promise.all([
@@ -183,11 +193,38 @@ try {
   if ('text' in aPayload) throw new Error('B-to-A payload exposed plaintext text')
   if (aPayload.key_id !== roomKeyB.keyId) throw new Error('B-to-A payload had the wrong encryption key ID')
   if ((await decryptText(roomKeyA.key, aPayload)) !== 'hello from B') throw new Error('A could not decrypt B message')
-  console.log('encrypted bidirectional broadcast messaging: ok')
+
+  const voiceBytes = new TextEncoder().encode('fake compressed audio bytes').buffer as ArrayBuffer
+  const encryptedVoiceForA = await encryptBytes(roomKeyB.key, roomKeyB.keyId, voiceBytes)
+  await channelB.send({
+    type: 'broadcast',
+    event: 'voice',
+    payload: {
+      sender: idB,
+      ...encryptedVoiceForA,
+      mime_type: 'audio/webm;codecs=opus',
+      duration_ms: 1200,
+    },
+  })
+  const aVoicePayload = await aSawVoice
+  if ('audio' in aVoicePayload || 'data' in aVoicePayload) throw new Error('voice payload exposed unencrypted audio')
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(aVoicePayload.ciphertext)) throw new Error('voice ciphertext was not base64 encoded')
+  const decryptedVoice = await decryptBytes(roomKeyA.key, aVoicePayload)
+  if (new TextDecoder().decode(decryptedVoice) !== 'fake compressed audio bytes') throw new Error('A could not decrypt B voice note')
+  if (aVoicePayload.mime_type !== 'audio/webm;codecs=opus') throw new Error('voice MIME type was not preserved')
+  console.log('encrypted bidirectional text and voice broadcast messaging: ok')
 
   const { data: endData, error: endError } = await a.rpc('end_room', { p_room_id: roomId })
   if (endError) throw new Error(`end_room failed: ${endError.message}`)
   if (endData !== true) throw new Error('end_room did not return true')
+  const { data: endedRows, error: endedError } = await a
+    .from('participants')
+    .select('status,room_id')
+    .eq('id', idA)
+  if (endedError) throw new Error(`participant post-end select failed: ${endedError.message}`)
+  if (endedRows?.[0]?.status !== 'offline' || endedRows?.[0]?.room_id !== null) {
+    throw new Error('end_room did not mark the participant offline')
+  }
   console.log('room ending RPC: ok')
 
   await Promise.all([a.removeChannel(channelA), b.removeChannel(channelB)])

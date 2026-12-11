@@ -71,13 +71,13 @@ export async function deriveRoomKey(context: EncryptionContext, peerPublicKeyJwk
   return { key, keyId }
 }
 
-export async function encryptText(key: CryptoKey, keyId: string, text: string): Promise<EncryptedMessagePayload> {
+export async function encryptBytes(
+  key: CryptoKey,
+  keyId: string,
+  bytes: ArrayBuffer,
+): Promise<EncryptedMessagePayload> {
   const ivBytes = crypto.getRandomValues(new Uint8Array(12))
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv: ivBytes },
-    key,
-    textEncoder.encode(text),
-  )
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ivBytes }, key, bytes)
   return {
     v: 1,
     iv: bytesToBase64(ivBytes),
@@ -86,11 +86,18 @@ export async function encryptText(key: CryptoKey, keyId: string, text: string): 
   }
 }
 
-export async function decryptText(key: CryptoKey, payload: EncryptedMessagePayload) {
-  const plaintext = await crypto.subtle.decrypt(
+export async function decryptBytes(key: CryptoKey, payload: EncryptedMessagePayload) {
+  return crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: base64ToBytes(payload.iv) },
     key,
     base64ToBytes(payload.ciphertext),
   )
-  return textDecoder.decode(plaintext)
+}
+
+export async function encryptText(key: CryptoKey, keyId: string, text: string): Promise<EncryptedMessagePayload> {
+  return encryptBytes(key, keyId, textEncoder.encode(text).buffer as ArrayBuffer)
+}
+
+export async function decryptText(key: CryptoKey, payload: EncryptedMessagePayload) {
+  return textDecoder.decode(await decryptBytes(key, payload))
 }
